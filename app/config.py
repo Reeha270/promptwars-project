@@ -9,6 +9,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 load_dotenv(PROJECT_ROOT / ".env")
 
 
@@ -23,7 +24,7 @@ class Settings:
     uploads_dir: Path = PROJECT_ROOT / "data" / "uploads"
     outputs_dir: Path = PROJECT_ROOT / "data" / "outputs"
     gemini_api_key: str = os.getenv("GEMINI_API_KEY", "").strip()
-    gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+    gemini_model: str = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
     detector_model_path: Path = Path(
         os.getenv("RESQORBIT_MODEL_PATH", str(PROJECT_ROOT / "data" / "models" / "detector.onnx"))
     )
@@ -60,7 +61,7 @@ def get_settings() -> Settings:
         model_path = PROJECT_ROOT / model_path
     return Settings(
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
-        gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash",
+        gemini_model=os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL,
         detector_model_path=model_path,
         host=os.getenv("RESQORBIT_HOST", "127.0.0.1"),
         port=int(os.getenv("RESQORBIT_PORT", "8000")),

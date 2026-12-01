@@ -21,6 +21,10 @@ COPY data/samples/ ./data/samples/
 
 RUN mkdir -p data/models data/uploads data/outputs
 
+COPY data/models/detector.labels.json ./data/models/
+
+RUN python -c "from scripts.fetch_assets import download_file, MODEL_URL, MODELS_DIR; download_file(MODEL_URL, MODELS_DIR / 'detector.onnx', timeout=180)"
+
 EXPOSE 8000
 
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

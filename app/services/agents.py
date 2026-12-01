@@ -142,6 +142,33 @@ def verify_gemini_connectivity(settings: Settings) -> dict[str, Any]:
         }
 
 
+def _is_transient_api_error(exc: Exception) -> bool:
+    """Return True for transient Gemini API capacity/rate-limit errors (503/429)."""
+    msg = str(exc).upper()
+    return "503" in msg or "UNAVAILABLE" in msg or "429" in msg or "RESOURCE_EXHAUSTED" in msg
+
+
+def _generate_with_retry(
+    client: genai.Client,
+    model: str,
+    contents: Any,
+    config: types.GenerateContentConfig,
+    max_attempts: int = 3,
+) -> Any:
+    """Call Gemini generate_content with short backoff on transient 503/429 spikes."""
+    for attempt in range(max_attempts):
+        try:
+            return client.models.generate_content(
+                model=model,
+                contents=contents,
+                config=config,
+            )
+        except Exception as exc:
+            if attempt + 1 >= max_attempts or not _is_transient_api_error(exc):
+                raise
+            time.sleep(1.0 * (attempt + 1))
+
+
 def run_specialized_agents(
     mission: MissionRecord,
     settings: Settings,
@@ -206,7 +233,8 @@ def run_specialized_agents(
 
         t0 = time.perf_counter()
         try:
-            response = client.models.generate_content(
+            response = _generate_with_retry(
+                client=client,
                 model=settings.gemini_model,
                 contents=contents,
                 config=types.GenerateContentConfig(
@@ -265,7 +293,8 @@ def run_specialized_agents(
     recommendations: list[ResponseRecommendation] = []
     t0 = time.perf_counter()
     try:
-        response = client.models.generate_content(
+        response = _generate_with_retry(
+            client=client,
             model=settings.gemini_model,
             contents=planner_prompt,
             config=types.GenerateContentConfig(

@@ -205,7 +205,7 @@ def test_gemini_unavailable_fallback_without_api_key(tmp_path: Path) -> None:
 
 
 def test_agents_strip_ungrounded_evidence_refs(tmp_path: Path) -> None:
-    settings = Settings(project_root=tmp_path, gemini_api_key="test-key-placeholder", gemini_model="gemini-2.5-flash")
+    settings = Settings(project_root=tmp_path, gemini_api_key="test-key-placeholder", gemini_model="gemini-3.8-flash")
     mission = _sample_mission_for_agents()
 
     agent_json = json.dumps(
@@ -241,8 +241,11 @@ def test_agents_strip_ungrounded_evidence_refs(tmp_path: Path) -> None:
         SimpleNamespace(text=planner_json),
     ]
 
+    seen_models: list[str] = []
+
     class _FakeModels:
-        def generate_content(self, **_kwargs: object) -> SimpleNamespace:
+        def generate_content(self, **kwargs: object) -> SimpleNamespace:
+            seen_models.append(str(kwargs.get("model", "")))
             return responses.pop(0)
 
     class _FakeClient:
@@ -254,8 +257,49 @@ def test_agents_strip_ungrounded_evidence_refs(tmp_path: Path) -> None:
 
     assert len(outputs) == 5
     assert all(o.status == "completed" for o in outputs)
+    assert seen_models == ["gemini-3.8-flash"] * 5
+    assert all(o.model_used == "gemini-3.8-flash" for o in outputs)
     for output in outputs:
         assert output.evidence_refs == ["D001"]
     assert len(recs) == 1
     assert recs[0].evidence_ids == ["D001"]
     assert recs[0].coordinates == (13.0827, 80.2707)
+
+
+def test_agents_retry_transient_503_error(tmp_path: Path) -> None:
+    settings = Settings(project_root=tmp_path, gemini_api_key="test-key-placeholder", gemini_model="gemini-3.8-flash")
+    mission = _sample_mission_for_agents()
+    valid_agent = json.dumps(
+        {
+            "summary": "Recovered after 503.",
+            "findings": ["D001 confirmed."],
+            "evidence_refs": ["D001"],
+            "recommended_actions": [],
+        }
+    )
+    valid_planner = json.dumps(
+        {
+            "summary": "Planner recovered.",
+            "findings": [],
+            "evidence_refs": ["D001"],
+            "recommendations": [],
+        }
+    )
+    calls = {"count": 0}
+
+    class _FlakyModels:
+        def generate_content(self, **_kwargs: object) -> SimpleNamespace:
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise RuntimeError("503 UNAVAILABLE")
+            return SimpleNamespace(text=valid_planner if calls["count"] >= 6 else valid_agent)
+
+    class _FlakyClient:
+        def __init__(self, **_kwargs: object) -> None:
+            self.models = _FlakyModels()
+
+    with patch("app.services.agents.genai.Client", _FlakyClient), patch("app.services.agents.time.sleep"):
+        outputs, _ = run_specialized_agents(mission, settings)
+
+    assert calls["count"] == 6
+    assert all(o.status == "completed" for o in outputs)
