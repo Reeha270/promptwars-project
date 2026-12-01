@@ -15,7 +15,11 @@ def _sanitize_csv_cell(value: Any) -> str:
     if value is None:
         return ""
     text = str(value)
-    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+    stripped = text.lstrip()
+    if text and (
+        text[0] in ("=", "+", "-", "@", "\t", "\r", "\n")
+        or (stripped and stripped[0] in ("=", "+", "-", "@"))
+    ):
         return f"'{text}"
     return text
 

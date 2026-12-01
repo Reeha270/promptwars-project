@@ -658,8 +658,19 @@ input[type="file"] {
 
 .rec-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.45rem;
+}
+
+.rec-note-input {
+  width: 190px;
+  font-size: 0.78rem;
+  padding: 0.3rem 0.5rem;
+}
+
+[aria-invalid="true"] {
+  border-color: var(--accent-red) !important;
 }
 
 /* Tables & Validation */

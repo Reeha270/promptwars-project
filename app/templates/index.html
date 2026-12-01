@@ -190,7 +190,8 @@
 
           <div class="form-row">
             <label for="input-primary-file">Primary UAV / Satellite Image or Video (required)</label>
-            <input id="input-primary-file" name="primary_file" type="file" accept=".jpg,.jpeg,.png,.webp,.tif,.tiff,.mp4,.avi,.mov,.webm" required>
+            <input id="input-primary-file" name="primary_file" type="file" accept=".jpg,.jpeg,.png,.webp,.tif,.tiff,.mp4,.avi,.mov,.webm" aria-describedby="upload-file-help" required>
+            <p id="upload-file-help" class="panel-note">Supported: JPG, PNG, WebP, TIFF, MP4, AVI, MOV, WebM (max 50 MB).</p>
           </div>
 
           <div class="form-two-col">

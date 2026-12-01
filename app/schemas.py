@@ -134,6 +134,7 @@ class ResponseRecommendation(BaseModel):
     coordinates: tuple[float, float] | None = None
     requires_human_review: bool = True
     review_status: Literal["pending_human_review", "approved", "rejected"] = "pending_human_review"
+    reviewer_note: str | None = None
 
 
 class MissionRecord(BaseModel):

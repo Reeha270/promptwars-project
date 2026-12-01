@@ -180,7 +180,8 @@ def run_specialized_agents(
     image_part: types.Part | None = None
     if visual_evidence_path and visual_evidence_path.exists():
         suffix = visual_evidence_path.suffix.lower()
-        mime = "image/png" if suffix == ".png" else "image/jpeg"
+        mime_map = {".png": "image/png", ".webp": "image/webp"}
+        mime = mime_map.get(suffix, "image/jpeg")
         image_part = types.Part.from_bytes(
             data=visual_evidence_path.read_bytes(),
             mime_type=mime,

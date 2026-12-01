@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import threading
 import uuid
 from collections import Counter
@@ -69,6 +70,7 @@ class MissionStore:
         mission_id: str,
         rec_id: str,
         review_status: str,
+        reviewer_note: str | None = None,
     ) -> ResponseRecommendation | None:
         with self._lock:
             mission = self._missions.get(mission_id)
@@ -77,6 +79,7 @@ class MissionStore:
             for rec in mission.recommendations:
                 if rec.recommendation_id == rec_id:
                     rec.review_status = review_status  # type: ignore[assignment]
+                    rec.reviewer_note = reviewer_note
                     return rec
             return None
 
@@ -149,18 +152,11 @@ def process_mission(
             raise ValueError(f"Invalid or unsupported image file: {primary_media_path.name}")
 
     # Extract genuine camera/geospatial metadata
-    if is_video:
-        camera_meta = extract_camera_metadata(
-            image_path=primary_media_path,
-            sidecar_path=sidecar_metadata_path,
-            override_metadata=override_metadata,
-        )
-    else:
-        camera_meta = extract_camera_metadata(
-            image_path=primary_media_path,
-            sidecar_path=sidecar_metadata_path,
-            override_metadata=override_metadata,
-        )
+    camera_meta = extract_camera_metadata(
+        image_path=primary_media_path,
+        sidecar_path=sidecar_metadata_path,
+        override_metadata=override_metadata,
+    )
 
     if camera_meta.georeference_status == "unavailable":
         warnings.append(
@@ -364,39 +360,43 @@ def create_upload_mission(
 
     mission_upload_dir = settings.uploads_dir / mission_id
     mission_upload_dir.mkdir(parents=True, exist_ok=True)
-    primary_path = mission_upload_dir / safe_primary
-    primary_path.write_bytes(primary_bytes)
+    try:
+        primary_path = mission_upload_dir / safe_primary
+        primary_path.write_bytes(primary_bytes)
 
-    pre_path: Path | None = None
-    post_path: Path | None = None
-    if pre_filename and pre_bytes:
-        safe_pre = sanitize_filename(pre_filename)
-        if Path(safe_pre).suffix.lower() not in ALLOWED_IMAGE_EXTS:
-            raise ValueError("Pre-disaster file must be a supported image format.")
-        pre_path = mission_upload_dir / f"pre_{safe_pre}"
-        pre_path.write_bytes(pre_bytes)
-    if post_filename and post_bytes:
-        safe_post = sanitize_filename(post_filename)
-        if Path(safe_post).suffix.lower() not in ALLOWED_IMAGE_EXTS:
-            raise ValueError("Post-disaster file must be a supported image format.")
-        post_path = mission_upload_dir / f"post_{safe_post}"
-        post_path.write_bytes(post_bytes)
+        pre_path: Path | None = None
+        post_path: Path | None = None
+        if pre_filename and pre_bytes:
+            safe_pre = sanitize_filename(pre_filename)
+            if Path(safe_pre).suffix.lower() not in ALLOWED_IMAGE_EXTS:
+                raise ValueError("Pre-disaster file must be a supported image format.")
+            pre_path = mission_upload_dir / f"pre_{safe_pre}"
+            pre_path.write_bytes(pre_bytes)
+        if post_filename and post_bytes:
+            safe_post = sanitize_filename(post_filename)
+            if Path(safe_post).suffix.lower() not in ALLOWED_IMAGE_EXTS:
+                raise ValueError("Post-disaster file must be a supported image format.")
+            post_path = mission_upload_dir / f"post_{safe_post}"
+            post_path.write_bytes(post_bytes)
 
-    # If user uploaded pre+post without separate post as primary, or primary is post:
-    if pre_path and not post_path and ext in ALLOWED_IMAGE_EXTS:
-        post_path = primary_path
+        # If user uploaded pre+post without separate post as primary, or primary is post:
+        if pre_path and not post_path and ext in ALLOWED_IMAGE_EXTS:
+            post_path = primary_path
 
-    return process_mission(
-        mission_id=mission_id,
-        name=name.strip() or f"Uploaded Mission ({safe_primary})",
-        source_type="uav_video" if ext in ALLOWED_VIDEO_EXTS else "upload",
-        dataset_attribution="User-uploaded imagery/video",
-        license_info="User-provided",
-        primary_media_path=primary_path,
-        settings=settings,
-        override_metadata=override_metadata,
-        pre_image_path=pre_path,
-        post_image_path=post_path,
-        ground_truth_path=None,
-        run_agents=run_agents,
-    )
+        return process_mission(
+            mission_id=mission_id,
+            name=name.strip() or f"Uploaded Mission ({safe_primary})",
+            source_type="uav_video" if ext in ALLOWED_VIDEO_EXTS else "upload",
+            dataset_attribution="User-uploaded imagery/video",
+            license_info="User-provided",
+            primary_media_path=primary_path,
+            settings=settings,
+            override_metadata=override_metadata,
+            pre_image_path=pre_path,
+            post_image_path=post_path,
+            ground_truth_path=None,
+            run_agents=run_agents,
+        )
+    except Exception:
+        shutil.rmtree(mission_upload_dir, ignore_errors=True)
+        raise

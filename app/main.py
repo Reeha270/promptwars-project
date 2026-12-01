@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import statistics
 import time
 from contextlib import asynccontextmanager
@@ -25,9 +26,36 @@ from app.services.missions import (
     create_upload_mission,
     load_curated_missions,
     mission_store,
+    sanitize_filename,
 )
 
 APP_DIR = Path(__file__).resolve().parent
+WMS_NAME_RE = re.compile(r"<Name>\s*([^<]{1,120}?)\s*</Name>")
+MAX_BHUVAN_BYTES = 65_536
+UPLOAD_CHUNK_BYTES = 1024 * 1024
+
+
+async def _read_upload_bounded(upload: UploadFile, max_bytes: int) -> bytes:
+    """Stream an UploadFile in chunks and abort before buffering oversized payloads."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload.read(UPLOAD_CHUNK_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            limit_label = (
+                f"{max_bytes // (1024 * 1024)} MB"
+                if max_bytes >= 1024 * 1024
+                else f"{max_bytes} bytes"
+            )
+            raise HTTPException(
+                status_code=413,
+                detail=f"Upload exceeds maximum allowed size of {limit_label}.",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 @asynccontextmanager
@@ -52,6 +80,14 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
     application.state.settings = settings
+
+    @application.middleware("http")
+    async def add_security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        return response
 
     templates = Jinja2Templates(directory=str(APP_DIR / "templates"))
     application.mount("/static", StaticFiles(directory=str(APP_DIR / "static")), name="static")
@@ -114,17 +150,44 @@ def create_app() -> FastAPI:
             "?service=WMS&version=1.1.1&request=GetCapabilities"
         )
         try:
+            chunks: list[bytes] = []
+            read_total = 0
             with httpx.Client(timeout=8, follow_redirects=False) as client:
                 with client.stream("GET", wms_url) as resp:
                     resp.raise_for_status()
-                    if resp.status_code != 200:
-                        raise ValueError("Unexpected Bhuvan response")
-            layer_names: list[str] = []
+                    for chunk in resp.iter_bytes(chunk_size=8192):
+                        if not chunk:
+                            continue
+                        remaining = MAX_BHUVAN_BYTES - read_total
+                        if remaining <= 0:
+                            break
+                        chunks.append(chunk[:remaining])
+                        read_total += min(len(chunk), remaining)
+                        if read_total >= MAX_BHUVAN_BYTES:
+                            break
+
+            body_text = b"".join(chunks).decode("utf-8", errors="ignore")
+            if "WMT_MS_Capabilities" not in body_text and "WMS_Capabilities" not in body_text:
+                return {
+                    "reachable": False,
+                    "endpoint": "https://bhuvan-vec1.nrsc.gov.in/bhuvan/ows",
+                    "sample_layers": [],
+                    "reason": "Response did not contain valid OGC WMS Capabilities XML.",
+                }
+
+            discovered: list[str] = []
+            for raw_name in WMS_NAME_RE.findall(body_text):
+                name = raw_name.strip()
+                if name and name != "OGC:WMS" and name not in discovered:
+                    discovered.append(name)
+                    if len(discovered) >= 15:
+                        break
+
             return {
                 "reachable": True,
                 "endpoint": "https://bhuvan-vec1.nrsc.gov.in/bhuvan/ows",
-                "sample_layers": layer_names[:15],
-                "note": "ISRO Bhuvan WMS Capabilities responded live.",
+                "sample_layers": discovered,
+                "note": f"ISRO Bhuvan WMS Capabilities verified ({len(discovered)} sample layer name(s) parsed).",
             }
         except Exception as exc:
             return {
@@ -163,9 +226,17 @@ def create_app() -> FastAPI:
         run_agents: bool = Form(default=True),
     ) -> MissionRecord:
         current_settings: Settings = request.app.state.settings
-        primary_bytes = await primary_file.read()
-        pre_bytes = await pre_file.read() if pre_file and pre_file.filename else None
-        post_bytes = await post_file.read() if post_file and post_file.filename else None
+        primary_bytes = await _read_upload_bounded(primary_file, current_settings.max_upload_bytes)
+        pre_bytes = (
+            await _read_upload_bounded(pre_file, current_settings.max_upload_bytes)
+            if pre_file and pre_file.filename
+            else None
+        )
+        post_bytes = (
+            await _read_upload_bounded(post_file, current_settings.max_upload_bytes)
+            if post_file and post_file.filename
+            else None
+        )
 
         override: dict[str, Any] = {}
         if any(
@@ -244,6 +315,7 @@ def create_app() -> FastAPI:
             mission_id=mission_id,
             rec_id=rec_id,
             review_status=payload.review_status,
+            reviewer_note=payload.reviewer_note,
         )
         if updated is None:
             raise HTTPException(
@@ -258,11 +330,12 @@ def create_app() -> FastAPI:
         if mission is None:
             raise HTTPException(status_code=404, detail=f"Mission '{mission_id}' not found.")
         csv_body = mission_to_csv(mission)
+        safe_id = sanitize_filename(mission.mission_id)
         return Response(
             content=csv_body,
             media_type="text/csv; charset=utf-8",
             headers={
-                "Content-Disposition": f'attachment; filename="{mission.mission_id}_detections.csv"'
+                "Content-Disposition": f'attachment; filename="{safe_id}_detections.csv"'
             },
         )
 
@@ -272,11 +345,12 @@ def create_app() -> FastAPI:
         if mission is None:
             raise HTTPException(status_code=404, detail=f"Mission '{mission_id}' not found.")
         geojson_body = mission_to_geojson(mission)
+        safe_id = sanitize_filename(mission.mission_id)
         return Response(
             content=geojson_body,
             media_type="application/geo+json; charset=utf-8",
             headers={
-                "Content-Disposition": f'attachment; filename="{mission.mission_id}_geodata.geojson"'
+                "Content-Disposition": f'attachment; filename="{safe_id}_geodata.geojson"'
             },
         )
 

@@ -81,14 +81,19 @@ def fetch_wikimedia_image(file_title: str, dest_name: str) -> dict[str, Any] | N
         license_name = extmeta.get("LicenseShortName", {}).get("value", "Wikimedia Commons License")
         artist = extmeta.get("Artist", {}).get("value", "Wikimedia Commons Contributor")
         # Strip simple HTML tags from artist string
-        clean_artist = artist.replace("<", " <").split("<")[0].strip() or "Wikimedia Commons"
+        clean_artist = artist.replace("<", " <").split("<")[0].strip()
+        attribution = (
+            f"Wikimedia Commons ({clean_artist})"
+            if clean_artist and "wikimedia" not in clean_artist.lower()
+            else "Wikimedia Commons"
+        )
         dest = SAMPLES_DIR / dest_name
         download_file(img_url, dest, timeout=60)
         return {
             "path": dest_name,
             "source_url": img_url,
             "license": license_name,
-            "attribution": clean_artist,
+            "attribution": attribution,
         }
     return None
 
@@ -127,7 +132,7 @@ def main() -> None:
                 "mission_id": "chennai-flood-aerial-2015",
                 "name": "Chennai Urban Flooding — Aerial Sector",
                 "source_type": "uav_image",
-                "dataset_attribution": f"Wikimedia Commons ({chennai_aerial['attribution']})",
+                "dataset_attribution": chennai_aerial["attribution"],
                 "license_info": chennai_aerial["license"],
                 "primary_media": chennai_aerial["path"],
                 "metadata_override": {
@@ -154,7 +159,7 @@ def main() -> None:
                 "mission_id": "chennai-rain-aerial-dec2015",
                 "name": "Chennai Flood Inundation — Dec 2015 Aerial",
                 "source_type": "uav_image",
-                "dataset_attribution": f"Wikimedia Commons / PIB ({chennai_relief['attribution']})",
+                "dataset_attribution": f"{chennai_relief['attribution']} / Press Information Bureau (PIB)",
                 "license_info": chennai_relief["license"],
                 "primary_media": chennai_relief["path"],
                 "metadata_override": {

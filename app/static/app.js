@@ -72,6 +72,21 @@
     }
   }
 
+  function setButtonBusy(button, busy) {
+    if (!button) return;
+    button.disabled = busy;
+    button.setAttribute("aria-busy", String(busy));
+  }
+
+  function focusDetectionMarker(detId) {
+    const marker = markerById.get(detId);
+    if (marker && map) {
+      map.setView(marker.getLatLng(), Math.max(map.getZoom(), 18));
+      marker.openPopup();
+      announce(`Focused map marker for detection ${detId}.`);
+    }
+  }
+
   function escapeHtml(value) {
     return String(value ?? "")
       .replaceAll("&", "&amp;")
@@ -296,6 +311,8 @@
 
     el.dmgModeCompare.classList.toggle("active", activeDamageMode === "compare");
     el.dmgModeOverlay.classList.toggle("active", activeDamageMode === "overlay");
+    el.dmgModeCompare.setAttribute("aria-pressed", String(activeDamageMode === "compare"));
+    el.dmgModeOverlay.setAttribute("aria-pressed", String(activeDamageMode === "overlay"));
     el.damageCompareWrap.classList.toggle("hidden", activeDamageMode !== "compare");
     el.damageOverlayWrap.classList.toggle("hidden", activeDamageMode !== "overlay");
 
@@ -376,6 +393,7 @@
         const coordText = rec.coordinates
           ? `Coordinates: ${rec.coordinates[0]}, ${rec.coordinates[1]}`
           : "Coordinates: not georeferenced";
+        const noteText = rec.reviewer_note ? ` · Reviewer note: ${rec.reviewer_note}` : "";
         return `
           <article class="rec-card">
             <div class="rec-main">
@@ -385,9 +403,11 @@
                 <span class="badge badge-${statusCls}">${escapeHtml(rec.review_status.replaceAll("_", " "))}</span>
               </div>
               <p class="agent-summary">${escapeHtml(rec.rationale)}</p>
-              <p class="panel-note">${escapeHtml(coordText)} · Evidence: ${(rec.evidence_ids || []).map((id) => `<code>${escapeHtml(id)}</code>`).join(" ") || "none"}</p>
+              <p class="panel-note">${escapeHtml(coordText)} · Evidence: ${(rec.evidence_ids || []).map((id) => `<code>${escapeHtml(id)}</code>`).join(" ") || "none"}${escapeHtml(noteText)}</p>
             </div>
             <div class="rec-actions">
+              <label for="note-${escapeHtml(rec.recommendation_id)}" class="sr-only">Reviewer note for ${escapeHtml(rec.recommendation_id)}</label>
+              <input id="note-${escapeHtml(rec.recommendation_id)}" type="text" class="rec-note-input" maxlength="500" placeholder="Optional reviewer note" value="${escapeHtml(rec.reviewer_note || "")}">
               <button type="button" class="btn btn-primary btn-sm" data-rec-action="approved" data-rec-id="${escapeHtml(rec.recommendation_id)}">Approve</button>
               <button type="button" class="btn btn-secondary btn-sm" data-rec-action="rejected" data-rec-id="${escapeHtml(rec.recommendation_id)}">Reject</button>
               <button type="button" class="btn btn-secondary btn-sm" data-rec-action="pending_human_review" data-rec-id="${escapeHtml(rec.recommendation_id)}">Reset</button>
@@ -416,8 +436,11 @@
             ? `${d.utm_easting}, ${d.utm_northing} (${escapeHtml(d.utm_crs || "")})`
             : "—";
         const clickable = d.latitude != null && d.longitude != null ? "clickable-row" : "";
+        const rowA11y = clickable
+          ? `role="button" aria-label="Focus map marker for ${escapeHtml(d.detection_id)} (${escapeHtml(d.label)})"`
+          : "";
         return `
-          <tr class="${clickable}" data-det-id="${escapeHtml(d.detection_id)}" tabindex="${clickable ? "0" : "-1"}">
+          <tr class="${clickable}" data-det-id="${escapeHtml(d.detection_id)}" tabindex="${clickable ? "0" : "-1"}" ${rowA11y}>
             <td><code>${escapeHtml(d.detection_id)}</code></td>
             <td>${escapeHtml(d.label)}</td>
             <td>${escapeHtml(d.category)}</td>
@@ -516,6 +539,8 @@
     if (!map.hasLayer(osmLayer)) map.addLayer(osmLayer);
     el.layerOsm.classList.add("active");
     el.layerTopo.classList.remove("active");
+    el.layerOsm.setAttribute("aria-pressed", "true");
+    el.layerTopo.setAttribute("aria-pressed", "false");
   });
   el.layerTopo.addEventListener("click", () => {
     if (!map) return;
@@ -523,6 +548,8 @@
     if (!map.hasLayer(topoLayer)) map.addLayer(topoLayer);
     el.layerTopo.classList.add("active");
     el.layerOsm.classList.remove("active");
+    el.layerTopo.setAttribute("aria-pressed", "true");
+    el.layerOsm.setAttribute("aria-pressed", "false");
   });
 
   el.dmgModeCompare.addEventListener("click", () => {
@@ -539,13 +566,17 @@
   });
 
   el.detectionsBody.addEventListener("click", (evt) => {
-    const row = evt.target.closest("tr[data-det-id]");
+    const row = evt.target.closest("tr.clickable-row[data-det-id]");
     if (!row) return;
-    const marker = markerById.get(row.dataset.detId);
-    if (marker && map) {
-      map.setView(marker.getLatLng(), Math.max(map.getZoom(), 18));
-      marker.openPopup();
-    }
+    focusDetectionMarker(row.dataset.detId);
+  });
+
+  el.detectionsBody.addEventListener("keydown", (evt) => {
+    if (evt.key !== "Enter" && evt.key !== " ") return;
+    const row = evt.target.closest("tr.clickable-row[data-det-id]");
+    if (!row) return;
+    evt.preventDefault();
+    focusDetectionMarker(row.dataset.detId);
   });
 
   el.btnExportCsv.addEventListener("click", () => {
@@ -561,7 +592,7 @@
   });
 
   el.btnVerifyGemini.addEventListener("click", async () => {
-    el.btnVerifyGemini.disabled = true;
+    setButtonBusy(el.btnVerifyGemini, true);
     announce("Checking Gemini API connectivity...");
     try {
       const res = await fetch("/api/system/gemini-status");
@@ -578,13 +609,13 @@
     } catch (err) {
       announce(`Gemini check failed: ${err.message}`);
     } finally {
-      el.btnVerifyGemini.disabled = false;
+      setButtonBusy(el.btnVerifyGemini, false);
     }
   });
 
   if (el.btnCheckBhuvan) {
     el.btnCheckBhuvan.addEventListener("click", async () => {
-      el.btnCheckBhuvan.disabled = true;
+      setButtonBusy(el.btnCheckBhuvan, true);
       announce("Probing ISRO Bhuvan OGC WMS endpoint...");
       try {
         const res = await fetch("/api/system/bhuvan-status");
@@ -597,13 +628,13 @@
       } catch (err) {
         announce(`ISRO Bhuvan probe failed: ${err.message}`);
       } finally {
-        el.btnCheckBhuvan.disabled = false;
+        setButtonBusy(el.btnCheckBhuvan, false);
       }
     });
   }
 
   el.btnRunBenchmark.addEventListener("click", async () => {
-    el.btnRunBenchmark.disabled = true;
+    setButtonBusy(el.btnRunBenchmark, true);
     announce("Running 5-pass ONNX CPU inference benchmark...");
     try {
       const res = await fetch("/api/benchmark?runs=5", { method: "POST" });
@@ -619,13 +650,13 @@
     } catch (err) {
       announce(`Benchmark failed: ${err.message}`);
     } finally {
-      el.btnRunBenchmark.disabled = false;
+      setButtonBusy(el.btnRunBenchmark, false);
     }
   });
 
   el.btnRunAgents.addEventListener("click", async () => {
     if (!activeMission) return;
-    el.btnRunAgents.disabled = true;
+    setButtonBusy(el.btnRunAgents, true);
     announce(`Running 5 specialized Gemini agents for ${activeMission.name}...`);
     try {
       const res = await fetch(`/api/missions/${encodeURIComponent(activeMission.mission_id)}/agents/run`, {
@@ -638,7 +669,7 @@
     } catch (err) {
       announce(`Agent run failed: ${err.message}`);
     } finally {
-      el.btnRunAgents.disabled = false;
+      setButtonBusy(el.btnRunAgents, false);
     }
   });
 
@@ -647,31 +678,50 @@
     if (!btn || !activeMission) return;
     const recId = btn.dataset.recId;
     const reviewStatus = btn.dataset.recAction;
-    btn.disabled = true;
+    const noteInput = document.getElementById(`note-${recId}`);
+    const reviewerNote = noteInput ? noteInput.value.trim() || null : null;
+    setButtonBusy(btn, true);
     try {
       const res = await fetch(
         `/api/missions/${encodeURIComponent(activeMission.mission_id)}/recommendations/${encodeURIComponent(recId)}/review`,
         {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ review_status: reviewStatus }),
+          body: JSON.stringify({ review_status: reviewStatus, reviewer_note: reviewerNote }),
         }
       );
       const updated = await res.json();
       if (!res.ok) throw new Error(updated.detail || "Review update failed");
       const rec = (activeMission.recommendations || []).find((r) => r.recommendation_id === recId);
-      if (rec) rec.review_status = updated.review_status;
+      if (rec) {
+        rec.review_status = updated.review_status;
+        rec.reviewer_note = updated.reviewer_note ?? null;
+      }
       renderAgents(activeMission);
       announce(`Recommendation ${recId} marked ${updated.review_status.replaceAll("_", " ")}.`);
     } catch (err) {
       announce(`Review update failed: ${err.message}`);
     } finally {
-      btn.disabled = false;
+      setButtonBusy(btn, false);
     }
   });
 
   el.uploadForm.addEventListener("submit", async (evt) => {
     evt.preventDefault();
+    const primaryInput = document.getElementById("input-primary-file");
+    const nameInput = document.getElementById("input-mission-name");
+    if (nameInput) nameInput.removeAttribute("aria-invalid");
+    if (primaryInput) primaryInput.removeAttribute("aria-invalid");
+
+    if (!primaryInput || !primaryInput.files || primaryInput.files.length === 0) {
+      if (primaryInput) {
+        primaryInput.setAttribute("aria-invalid", "true");
+        primaryInput.focus();
+      }
+      announce("Validation error: select a primary UAV or satellite image or video before submitting.");
+      return;
+    }
+
     const formData = new FormData(el.uploadForm);
     // Strip empty optional numeric fields so FastAPI Form(float | None) parses cleanly
     for (const key of ["latitude", "longitude", "altitude_m", "heading_deg", "fov_horizontal_deg", "gsd_m_per_px", "gnss_constellation", "navic_hdop"]) {
@@ -679,7 +729,7 @@
     }
     formData.set("run_agents", document.getElementById("input-run-agents").checked ? "true" : "false");
 
-    el.btnUploadSubmit.disabled = true;
+    setButtonBusy(el.btnUploadSubmit, true);
     announce("Uploading and processing imagery with ONNX CPU runtime...");
     try {
       const res = await fetch("/api/missions/upload", {
@@ -694,7 +744,7 @@
     } catch (err) {
       announce(`Ingestion failed: ${err.message}`);
     } finally {
-      el.btnUploadSubmit.disabled = false;
+      setButtonBusy(el.btnUploadSubmit, false);
     }
   });
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 from pathlib import Path
 from typing import Any
@@ -12,7 +13,38 @@ from pyproj import CRS, Geod, Transformer
 
 from app.schemas import CameraMetadata, Detection
 
+logger = logging.getLogger(__name__)
 WGS84_GEOD = Geod(ellps="WGS84")
+VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".webm"}
+METADATA_FIELDS = (
+    "latitude",
+    "longitude",
+    "altitude_m",
+    "heading_deg",
+    "pitch_deg",
+    "roll_deg",
+    "fov_horizontal_deg",
+    "gsd_m_per_px",
+    "epsg_code",
+    "gnss_constellation",
+    "positioning_datum",
+    "navic_hdop",
+    "navic_satellites_used",
+    "telemetry_note",
+)
+
+
+def _merge_metadata_fields(
+    data: dict[str, Any],
+    sources: list[str],
+    payload: dict[str, Any],
+    default_source: str,
+) -> None:
+    """Merge non-null metadata fields from a sidecar or override dictionary."""
+    for key in METADATA_FIELDS:
+        if payload.get(key) is not None:
+            data[key] = payload[key]
+    sources.append(str(payload.get("metadata_source") or default_source))
 
 
 def _rational_to_float(value: Any) -> float | None:
@@ -54,92 +86,52 @@ def extract_camera_metadata(
     data: dict[str, Any] = {}
     sources: list[str] = []
 
-    # 1. Read EXIF tags if available
-    try:
-        with Image.open(image_path) as img:
-            exif_raw = img.getexif()
-            if exif_raw:
-                exif_named = {ExifTags.TAGS.get(k, k): v for k, v in exif_raw.items()}
-                gps_ifd = exif_raw.get_ifd(ExifTags.IFD.GPSInfo)
-                if gps_ifd:
-                    gps_named = {ExifTags.GPSTAGS.get(k, k): v for k, v in gps_ifd.items()}
-                    lat = _dms_to_decimal(
-                        gps_named.get("GPSLatitude"), gps_named.get("GPSLatitudeRef")
-                    )
-                    lon = _dms_to_decimal(
-                        gps_named.get("GPSLongitude"), gps_named.get("GPSLongitudeRef")
-                    )
-                    alt = _rational_to_float(gps_named.get("GPSAltitude"))
-                    if alt is not None and gps_named.get("GPSAltitudeRef") == 1:
-                        alt = -alt
-                    if lat is not None and lon is not None:
-                        data["latitude"] = round(lat, 7)
-                        data["longitude"] = round(lon, 7)
-                        data.setdefault("gnss_constellation", "EXIF GPS")
-                        sources.append("EXIF_GPS")
-                    if alt is not None and alt >= 0:
-                        data["altitude_m"] = round(alt, 2)
-                    direction = _rational_to_float(gps_named.get("GPSImgDirection"))
-                    if direction is not None and 0.0 <= direction <= 360.0:
-                        data["heading_deg"] = round(direction, 2)
+    # 1. Read EXIF tags for image inputs if available
+    if image_path.suffix.lower() not in VIDEO_EXTENSIONS:
+        try:
+            with Image.open(image_path) as img:
+                exif_raw = img.getexif()
+                if exif_raw:
+                    exif_named = {ExifTags.TAGS.get(k, k): v for k, v in exif_raw.items()}
+                    gps_ifd = exif_raw.get_ifd(ExifTags.IFD.GPSInfo)
+                    if gps_ifd:
+                        gps_named = {ExifTags.GPSTAGS.get(k, k): v for k, v in gps_ifd.items()}
+                        lat = _dms_to_decimal(
+                            gps_named.get("GPSLatitude"), gps_named.get("GPSLatitudeRef")
+                        )
+                        lon = _dms_to_decimal(
+                            gps_named.get("GPSLongitude"), gps_named.get("GPSLongitudeRef")
+                        )
+                        alt = _rational_to_float(gps_named.get("GPSAltitude"))
+                        if alt is not None and gps_named.get("GPSAltitudeRef") == 1:
+                            alt = -alt
+                        if lat is not None and lon is not None:
+                            data["latitude"] = round(lat, 7)
+                            data["longitude"] = round(lon, 7)
+                            data.setdefault("gnss_constellation", "EXIF GPS")
+                            sources.append("EXIF_GPS")
+                        if alt is not None and alt >= 0:
+                            data["altitude_m"] = round(alt, 2)
+                        direction = _rational_to_float(gps_named.get("GPSImgDirection"))
+                        if direction is not None and 0.0 <= direction <= 360.0:
+                            data["heading_deg"] = round(direction, 2)
 
-                focal_35 = _rational_to_float(exif_named.get("FocalLengthIn35mmFilm"))
-                if focal_35 and focal_35 > 0:
-                    # Horizontal FOV for 36mm full-frame equivalent sensor width
-                    fov_rad = 2.0 * math.atan(36.0 / (2.0 * focal_35))
-                    data["fov_horizontal_deg"] = round(math.degrees(fov_rad), 2)
-    except Exception:
-        # Non-fatal: image may lack EXIF (e.g. PNG) or be unreadable by PIL EXIF parser
-        pass
+                    focal_35 = _rational_to_float(exif_named.get("FocalLengthIn35mmFilm"))
+                    if focal_35 and focal_35 > 0:
+                        # Horizontal FOV for 36mm full-frame equivalent sensor width
+                        fov_rad = 2.0 * math.atan(36.0 / (2.0 * focal_35))
+                        data["fov_horizontal_deg"] = round(math.degrees(fov_rad), 2)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logger.debug("EXIF metadata unavailable for %s: %s", image_path.name, exc)
 
     # 2. Read sidecar JSON if present
     if sidecar_path and sidecar_path.exists():
         sidecar_data = json.loads(sidecar_path.read_text(encoding="utf-8"))
-        for key in (
-            "latitude",
-            "longitude",
-            "altitude_m",
-            "heading_deg",
-            "pitch_deg",
-            "roll_deg",
-            "fov_horizontal_deg",
-            "gsd_m_per_px",
-            "epsg_code",
-            "gnss_constellation",
-            "positioning_datum",
-            "navic_hdop",
-            "navic_satellites_used",
-            "telemetry_note",
-        ):
-            if sidecar_data.get(key) is not None:
-                data[key] = sidecar_data[key]
-        if sidecar_data.get("metadata_source"):
-            sources.append(str(sidecar_data["metadata_source"]))
-        else:
-            sources.append("sidecar_json")
+        _merge_metadata_fields(data, sources, sidecar_data, "sidecar_json")
 
     # 3. Apply explicit mission override metadata (only non-null values)
     if override_metadata:
-        for key in (
-            "latitude",
-            "longitude",
-            "altitude_m",
-            "heading_deg",
-            "pitch_deg",
-            "roll_deg",
-            "fov_horizontal_deg",
-            "gsd_m_per_px",
-            "epsg_code",
-            "gnss_constellation",
-            "positioning_datum",
-            "navic_hdop",
-            "navic_satellites_used",
-            "telemetry_note",
-        ):
-            if override_metadata.get(key) is not None:
-                data[key] = override_metadata[key]
-        if override_metadata.get("metadata_source"):
-            sources.append(str(override_metadata["metadata_source"]))
+        _merge_metadata_fields(data, sources, override_metadata, "override_metadata")
 
     missing_fields: list[str] = []
     if data.get("latitude") is None or data.get("longitude") is None:

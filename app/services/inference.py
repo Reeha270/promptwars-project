@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
 import threading
 import time
 from pathlib import Path
@@ -13,6 +14,8 @@ import numpy as np
 import onnxruntime as ort
 
 from app.schemas import BoundingBox, Detection, InferenceMetrics
+
+logger = logging.getLogger(__name__)
 
 # VisDrone-DET 10 classes (used by steven0226/uav-traffic-vision)
 VISDRONE_CLASSES: dict[int, str] = {
@@ -128,8 +131,8 @@ class OnnxDetectorService:
                 parsed = ast.literal_eval(custom["names"])
                 if isinstance(parsed, dict):
                     return {int(k): str(v) for k, v in parsed.items()}, source_desc
-            except Exception:
-                pass
+            except (SyntaxError, ValueError) as exc:
+                logger.debug("Could not parse ONNX class names metadata: %s", exc)
 
         # Infer label table from output tensor dimension
         out_shape = session.get_outputs()[0].shape
@@ -198,8 +201,11 @@ class OnnxDetectorService:
                 scores.append(conf)
                 class_ids.append(int(round(float(row[5]))))
         else:
-            # Standard YOLOv8 raw output: (4 + num_classes, num_anchors) or transposed
-            if arr.shape[0] < arr.shape[1]:
+            # Standard YOLOv8 raw output: (4 + num_classes, num_anchors) or (num_anchors, 4 + num_classes)
+            expected_channels = 4 + len(labels)
+            if arr.shape[0] == expected_channels and arr.shape[1] != expected_channels:
+                preds = arr.T
+            elif arr.shape[0] < arr.shape[1] and arr.shape[1] != expected_channels:
                 preds = arr.T
             else:
                 preds = arr
@@ -292,6 +298,91 @@ class OnnxDetectorService:
             )
         return annotated
 
+    @staticmethod
+    def _resolve_input_size(session: ort.InferenceSession) -> tuple[str, int, int]:
+        """Return (input_name, target_width, target_height) from the ONNX input tensor."""
+        input_meta = session.get_inputs()[0]
+        input_shape = input_meta.shape
+        target_h = int(input_shape[2]) if isinstance(input_shape[2], int) else 640
+        target_w = int(input_shape[3]) if isinstance(input_shape[3], int) else 640
+        return input_meta.name, target_w, target_h
+
+    def _infer_frame(
+        self,
+        session: ort.InferenceSession,
+        labels: dict[int, str],
+        frame: np.ndarray,
+        input_name: str,
+        target_size: tuple[int, int],
+        conf_threshold: float,
+        iou_threshold: float,
+        frame_index: int | None = None,
+    ) -> tuple[list[Detection], np.ndarray, tuple[float, float, float]]:
+        """Run shared preprocessing, ONNX CPU inference, decoding, and box rendering for one frame."""
+        orig_h, orig_w = frame.shape[:2]
+
+        t0 = time.perf_counter()
+        letterboxed, scale, pad = self._letterbox(frame, target_size)
+        rgb = cv2.cvtColor(letterboxed, cv2.COLOR_BGR2RGB)
+        tensor = (rgb.astype(np.float32) / 255.0).transpose(2, 0, 1)[np.newaxis, ...]
+        t1 = time.perf_counter()
+
+        outputs = session.run(None, {input_name: tensor})
+        t2 = time.perf_counter()
+
+        detections = self._decode_outputs(
+            outputs[0],
+            labels=labels,
+            orig_w=orig_w,
+            orig_h=orig_h,
+            scale=scale,
+            pad=pad,
+            conf_threshold=conf_threshold,
+            iou_threshold=iou_threshold,
+            frame_index=frame_index,
+        )
+        t3 = time.perf_counter()
+
+        annotated = self.draw_detections(frame, detections)
+        timings_ms = (
+            (t1 - t0) * 1000.0,
+            (t2 - t1) * 1000.0,
+            (t3 - t2) * 1000.0,
+        )
+        return detections, annotated, timings_ms
+
+    @staticmethod
+    def _build_metrics(
+        model_path: Path,
+        model_source: str,
+        session: ort.InferenceSession,
+        orig_w: int,
+        orig_h: int,
+        preprocess_ms: float,
+        inference_ms: float,
+        postprocess_ms: float,
+        frames_processed: int,
+    ) -> InferenceMetrics:
+        """Build rounded InferenceMetrics from accumulated or single-frame timings."""
+        avg_pre = preprocess_ms / frames_processed
+        avg_inf = inference_ms / frames_processed
+        avg_post = postprocess_ms / frames_processed
+        avg_total = avg_pre + avg_inf + avg_post
+        fps_eq = 1000.0 / avg_total if avg_total > 0 else 0.0
+        return InferenceMetrics(
+            model_name=model_path.name,
+            model_source=model_source,
+            provider=session.get_providers()[0],
+            image_width=orig_w,
+            image_height=orig_h,
+            preprocess_ms=round(avg_pre, 2),
+            inference_ms=round(avg_inf, 2),
+            postprocess_ms=round(avg_post, 2),
+            total_ms=round(avg_total, 2),
+            fps_equivalent=round(fps_eq, 2),
+            frames_processed=frames_processed,
+        )
+
     def run_image_inference(
         self,
         image_path: Path,
@@ -307,53 +398,29 @@ class OnnxDetectorService:
             raise ValueError(f"Unable to read image file: {image_path}")
 
         orig_h, orig_w = bgr.shape[:2]
-        input_meta = session.get_inputs()[0]
-        input_shape = input_meta.shape
-        target_h = int(input_shape[2]) if isinstance(input_shape[2], int) else 640
-        target_w = int(input_shape[3]) if isinstance(input_shape[3], int) else 640
-
-        t0 = time.perf_counter()
-        letterboxed, scale, pad = self._letterbox(bgr, (target_w, target_h))
-        rgb = cv2.cvtColor(letterboxed, cv2.COLOR_BGR2RGB)
-        tensor = (rgb.astype(np.float32) / 255.0).transpose(2, 0, 1)[np.newaxis, ...]
-        t1 = time.perf_counter()
-
-        outputs = session.run(None, {input_meta.name: tensor})
-        t2 = time.perf_counter()
-
-        detections = self._decode_outputs(
-            outputs[0],
+        input_name, target_w, target_h = self._resolve_input_size(session)
+        detections, annotated, (pre_ms, inf_ms, post_ms) = self._infer_frame(
+            session=session,
             labels=labels,
-            orig_w=orig_w,
-            orig_h=orig_h,
-            scale=scale,
-            pad=pad,
+            frame=bgr,
+            input_name=input_name,
+            target_size=(target_w, target_h),
             conf_threshold=conf_threshold,
             iou_threshold=iou_threshold,
         )
-        t3 = time.perf_counter()
 
-        annotated = self.draw_detections(bgr, detections)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         cv2.imwrite(str(output_path), annotated)
 
-        preprocess_ms = (t1 - t0) * 1000.0
-        inference_ms = (t2 - t1) * 1000.0
-        postprocess_ms = (t3 - t2) * 1000.0
-        total_ms = (t3 - t0) * 1000.0
-        fps = 1000.0 / total_ms if total_ms > 0 else 0.0
-
-        metrics = InferenceMetrics(
-            model_name=model_path.name,
+        metrics = self._build_metrics(
+            model_path=model_path,
             model_source=model_source,
-            provider=session.get_providers()[0],
-            image_width=orig_w,
-            image_height=orig_h,
-            preprocess_ms=round(preprocess_ms, 2),
-            inference_ms=round(inference_ms, 2),
-            postprocess_ms=round(postprocess_ms, 2),
-            total_ms=round(total_ms, 2),
-            fps_equivalent=round(fps, 2),
+            session=session,
+            orig_w=orig_w,
+            orig_h=orig_h,
+            preprocess_ms=pre_ms,
+            inference_ms=inf_ms,
+            postprocess_ms=post_ms,
             frames_processed=1,
         )
         supported_categories = {map_label_to_category(v) for v in labels.values()}
@@ -380,10 +447,7 @@ class OnnxDetectorService:
         orig_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         fps_in = cap.get(cv2.CAP_PROP_FPS) or 15.0
 
-        input_meta = session.get_inputs()[0]
-        input_shape = input_meta.shape
-        target_h = int(input_shape[2]) if isinstance(input_shape[2], int) else 640
-        target_w = int(input_shape[3]) if isinstance(input_shape[3], int) else 640
+        input_name, target_w, target_h = self._resolve_input_size(session)
 
         output_video_path.parent.mkdir(parents=True, exist_ok=True)
         fourcc = cv2.VideoWriter_fourcc(*"mp4v")
@@ -409,33 +473,21 @@ class OnnxDetectorService:
                     frame_idx += 1
                     continue
 
-                t0 = time.perf_counter()
-                letterboxed, scale, pad = self._letterbox(frame, (target_w, target_h))
-                rgb = cv2.cvtColor(letterboxed, cv2.COLOR_BGR2RGB)
-                tensor = (rgb.astype(np.float32) / 255.0).transpose(2, 0, 1)[np.newaxis, ...]
-                t1 = time.perf_counter()
-
-                outputs = session.run(None, {input_meta.name: tensor})
-                t2 = time.perf_counter()
-
-                frame_dets = self._decode_outputs(
-                    outputs[0],
+                frame_dets, annotated, (pre_ms, inf_ms, post_ms) = self._infer_frame(
+                    session=session,
                     labels=labels,
-                    orig_w=orig_w,
-                    orig_h=orig_h,
-                    scale=scale,
-                    pad=pad,
+                    frame=frame,
+                    input_name=input_name,
+                    target_size=(target_w, target_h),
                     conf_threshold=conf_threshold,
                     iou_threshold=iou_threshold,
                     frame_index=frame_idx,
                 )
-                t3 = time.perf_counter()
 
-                total_pre += (t1 - t0) * 1000.0
-                total_inf += (t2 - t1) * 1000.0
-                total_post += (t3 - t2) * 1000.0
+                total_pre += pre_ms
+                total_inf += inf_ms
+                total_post += post_ms
 
-                annotated = self.draw_detections(frame, frame_dets)
                 writer.write(annotated)
                 if len(frame_dets) > best_count:
                     best_count = len(frame_dets)
@@ -454,23 +506,15 @@ class OnnxDetectorService:
         if best_keyframe is not None:
             cv2.imwrite(str(keyframe_output_path), best_keyframe)
 
-        avg_pre = total_pre / frames_processed
-        avg_inf = total_inf / frames_processed
-        avg_post = total_post / frames_processed
-        avg_total = avg_pre + avg_inf + avg_post
-        fps_eq = 1000.0 / avg_total if avg_total > 0 else 0.0
-
-        metrics = InferenceMetrics(
-            model_name=model_path.name,
+        metrics = self._build_metrics(
+            model_path=model_path,
             model_source=model_source,
-            provider=session.get_providers()[0],
-            image_width=orig_w,
-            image_height=orig_h,
-            preprocess_ms=round(avg_pre, 2),
-            inference_ms=round(avg_inf, 2),
-            postprocess_ms=round(avg_post, 2),
-            total_ms=round(avg_total, 2),
-            fps_equivalent=round(fps_eq, 2),
+            session=session,
+            orig_w=orig_w,
+            orig_h=orig_h,
+            preprocess_ms=total_pre,
+            inference_ms=total_inf,
+            postprocess_ms=total_post,
             frames_processed=frames_processed,
         )
         supported_categories = {map_label_to_category(v) for v in labels.values()}

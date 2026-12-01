@@ -58,6 +58,13 @@ def test_csv_sanitizes_formula_injection() -> None:
     assert "10.0001000" in csv_text
 
 
+def test_csv_sanitizes_leading_whitespace_formula() -> None:
+    mission = _sample_mission()
+    mission.name = "  =cmd()"
+    csv_text = mission_to_csv(mission)
+    assert "'  =cmd()" in csv_text
+
+
 def test_geojson_includes_only_georeferenced_detections() -> None:
     geo = json.loads(mission_to_geojson(_sample_mission()))
     assert geo["type"] == "FeatureCollection"
