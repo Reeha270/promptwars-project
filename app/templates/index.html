@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ResQOrbit — Agentic AI Disaster Intelligence System</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="anonymous">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <a href="#main-content" class="skip-link">Skip to main dashboard content</a>
+
+  <header class="topbar" role="banner">
+    <div class="topbar-brand">
+      <div class="brand-mark" aria-hidden="true">RQ</div>
+      <div>
+        <h1 class="brand-title">ResQOrbit</h1>
+        <p class="brand-subtitle">Agentic AI Disaster Intelligence System · v{{ version }}</p>
+      </div>
+    </div>
+
+    <nav class="topbar-controls" aria-label="Mission and system controls">
+      <div class="control-group">
+        <label for="mission-select" class="control-label">Active Mission</label>
+        <select id="mission-select" class="select-input" aria-label="Select disaster assessment mission"></select>
+      </div>
+
+      <div class="status-pills" aria-label="System runtime status">
+        <span id="pill-detector" class="status-pill {{ 'pill-ok' if detector_available else 'pill-warn' }}">
+          ONNX CPU: {{ detector_name if detector_available else 'Missing' }}
+        </span>
+        <span id="pill-gemini" class="status-pill {{ 'pill-ok' if gemini_configured else 'pill-warn' }}">
+          Gemini: {{ gemini_model if gemini_configured else 'Key Not Set' }}
+        </span>
+      </div>
+
+      <div class="topbar-actions">
+        <button type="button" id="btn-verify-gemini" class="btn btn-secondary">Verify Gemini</button>
+        <button type="button" id="btn-check-bhuvan" class="btn btn-secondary">Check Bhuvan</button>
+        <button type="button" id="btn-run-benchmark" class="btn btn-secondary">Benchmark CPU</button>
+      </div>
+    </nav>
+  </header>
+
+  <div id="live-banner" class="live-banner" role="status" aria-live="polite">
+    System ready. Select a mission or ingest real UAV/satellite imagery.
+  </div>
+
+  <main id="main-content" class="dashboard-shell">
+    <!-- KPI Telemetry Strip -->
+    <section class="kpi-grid" aria-label="Mission telemetry summary">
+      <article class="kpi-card">
+        <h2 class="kpi-label">Object Detections</h2>
+        <p id="kpi-total-detections" class="kpi-value">0</p>
+        <p id="kpi-category-breakdown" class="kpi-meta">People: 0 · Vehicles: 0 · Buildings: 0</p>
+      </article>
+      <article class="kpi-card">
+        <h2 class="kpi-label">Georeferencing</h2>
+        <p id="kpi-georef-status" class="kpi-value">Unavailable</p>
+        <p id="kpi-georef-meta" class="kpi-meta">Metadata source: —</p>
+      </article>
+      <article class="kpi-card">
+        <h2 class="kpi-label">Before/After Change</h2>
+        <p id="kpi-damage-pct" class="kpi-value">N/A</p>
+        <p id="kpi-damage-meta" class="kpi-meta">No pre/post pair loaded</p>
+      </article>
+      <article class="kpi-card">
+        <h2 class="kpi-label">ONNX CPU Latency</h2>
+        <p id="kpi-latency" class="kpi-value">—</p>
+        <p id="kpi-fps" class="kpi-meta">Provider: CPUExecutionProvider</p>
+      </article>
+    </section>
+
+    <!-- Mission Warnings / Honest Metadata Disclosures -->
+    <section id="warnings-panel" class="panel warnings-panel hidden" aria-label="Data and metadata notices">
+      <h2 class="panel-title-sm">Operational Notices &amp; Metadata Completeness</h2>
+      <ul id="warnings-list" class="warnings-list"></ul>
+    </section>
+
+    <!-- Primary Analysis Grid: Imagery + Map -->
+    <div class="primary-grid">
+      <section class="panel" aria-labelledby="imagery-heading">
+        <div class="panel-header">
+          <div>
+            <h2 id="imagery-heading" class="panel-title">Annotated Imagery &amp; Video</h2>
+            <p id="mission-attribution" class="panel-subtitle">—</p>
+          </div>
+          <div class="segmented-control" role="group" aria-label="Imagery view mode">
+            <button type="button" id="view-annotated" class="seg-btn active" aria-pressed="true">Annotated</button>
+            <button type="button" id="view-original" class="seg-btn" aria-pressed="false">Original</button>
+            <button type="button" id="view-video" class="seg-btn hidden" aria-pressed="false">Video</button>
+          </div>
+        </div>
+
+        <div class="media-stage">
+          <img id="media-image" src="" alt="Annotated disaster assessment imagery" class="media-preview">
+          <video id="media-video" controls class="media-preview hidden">
+            Your browser does not support HTML5 video playback.
+          </video>
+          <p id="media-empty" class="empty-state hidden">No media loaded for this mission.</p>
+        </div>
+
+        <div class="metadata-strip" id="camera-meta-strip" aria-label="Camera and sensor metadata"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="map-heading">
+        <div class="panel-header">
+          <div>
+            <h2 id="map-heading" class="panel-title">Geospatial Map (OpenStreetMap)</h2>
+            <p id="map-subtitle" class="panel-subtitle">WGS84 &amp; dynamic UTM projections · No PII displayed</p>
+          </div>
+          <div class="segmented-control" role="group" aria-label="Base map layer">
+            <button type="button" id="layer-osm" class="seg-btn active" aria-pressed="true">OSM Street</button>
+            <button type="button" id="layer-topo" class="seg-btn" aria-pressed="false">Topo</button>
+          </div>
+        </div>
+
+        <div id="map-container" class="map-container" role="region" aria-label="Interactive disaster map"></div>
+        <p id="map-notice" class="panel-note"></p>
+      </section>
+    </div>
+
+    <!-- Before/After Damage Analysis + Upload Ingestion -->
+    <div class="secondary-grid">
+      <section class="panel" aria-labelledby="damage-heading">
+        <div class="panel-header">
+          <div>
+            <h2 id="damage-heading" class="panel-title">Before / After Damage Assessment</h2>
+            <p class="panel-subtitle">Structural similarity, intensity change, and RGB water-proxy expansion</p>
+          </div>
+          <div class="segmented-control" role="group" aria-label="Damage display mode">
+            <button type="button" id="dmg-mode-compare" class="seg-btn active" aria-pressed="true">Before/After</button>
+            <button type="button" id="dmg-mode-overlay" class="seg-btn" aria-pressed="false">Heatmap Overlay</button>
+          </div>
+        </div>
+
+        <div id="damage-available-view" class="hidden">
+          <div id="damage-compare-wrap" class="compare-grid">
+            <figure class="compare-fig">
+              <figcaption>Pre-Disaster</figcaption>
+              <img id="dmg-pre-img" src="" alt="Pre-disaster reference imagery" class="compare-img">
+            </figure>
+            <figure class="compare-fig">
+              <figcaption>Post-Disaster</figcaption>
+              <img id="dmg-post-img" src="" alt="Post-disaster imagery" class="compare-img">
+            </figure>
+          </div>
+          <div id="damage-overlay-wrap" class="hidden">
+            <figure class="compare-fig">
+              <figcaption>Change &amp; Severe Damage Contours</figcaption>
+              <img id="dmg-overlay-img" src="" alt="Before/after damage heatmap overlay" class="compare-img">
+            </figure>
+          </div>
+
+          <div id="damage-stats-row" class="stats-row"></div>
+          <div class="table-scroll">
+            <table class="data-table" aria-label="Damage grid cells">
+              <thead>
+                <tr>
+                  <th scope="col">Cell</th>
+                  <th scope="col">Changed %</th>
+                  <th scope="col">Severe %</th>
+                  <th scope="col">Water Expansion %</th>
+                  <th scope="col">Severity</th>
+                </tr>
+              </thead>
+              <tbody id="damage-cells-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <p id="damage-unavailable-msg" class="empty-state">
+          Before/after comparison is unavailable for this mission (no pre/post image pair).
+        </p>
+      </section>
+
+      <section class="panel" aria-labelledby="upload-heading">
+        <div class="panel-header">
+          <div>
+            <h2 id="upload-heading" class="panel-title">Ingest Real UAV / Satellite Media</h2>
+            <p class="panel-subtitle">Run ONNX CPU detection, georeferencing, change analysis, and Gemini agents</p>
+          </div>
+        </div>
+
+        <form id="upload-form" class="upload-form" novalidate>
+          <div class="form-row">
+            <label for="input-mission-name">Mission Name</label>
+            <input id="input-mission-name" name="name" type="text" placeholder="e.g. Coastal Flood UAV Sortie" required>
+          </div>
+
+          <div class="form-row">
+            <label for="input-primary-file">Primary UAV / Satellite Image or Video (required)</label>
+            <input id="input-primary-file" name="primary_file" type="file" accept=".jpg,.jpeg,.png,.webp,.tif,.tiff,.mp4,.avi,.mov,.webm" required>
+          </div>
+
+          <div class="form-two-col">
+            <div class="form-row">
+              <label for="input-pre-file">Pre-Disaster Image (optional)</label>
+              <input id="input-pre-file" name="pre_file" type="file" accept=".jpg,.jpeg,.png,.webp,.tif,.tiff">
+            </div>
+            <div class="form-row">
+              <label for="input-post-file">Post-Disaster Image (optional)</label>
+              <input id="input-post-file" name="post_file" type="file" accept=".jpg,.jpeg,.png,.webp,.tif,.tiff">
+            </div>
+          </div>
+
+          <fieldset class="meta-fieldset">
+            <legend>Optional Camera Georeference Override (used if EXIF GPS is absent)</legend>
+            <div class="form-three-col">
+              <div class="form-row">
+                <label for="input-lat">Latitude (Chennai ~13.08)</label>
+                <input id="input-lat" name="latitude" type="number" step="any" min="-90" max="90" placeholder="13.0827">
+              </div>
+              <div class="form-row">
+                <label for="input-lon">Longitude (Chennai ~80.27)</label>
+                <input id="input-lon" name="longitude" type="number" step="any" min="-180" max="180" placeholder="80.2707">
+              </div>
+              <div class="form-row">
+                <label for="input-alt">Altitude (m)</label>
+                <input id="input-alt" name="altitude_m" type="number" step="any" min="0" placeholder="50">
+              </div>
+            </div>
+            <div class="form-three-col">
+              <div class="form-row">
+                <label for="input-heading">Heading (deg)</label>
+                <input id="input-heading" name="heading_deg" type="number" step="any" min="0" max="360" placeholder="0">
+              </div>
+              <div class="form-row">
+                <label for="input-fov">Horiz. FOV (deg)</label>
+                <input id="input-fov" name="fov_horizontal_deg" type="number" step="any" min="1" max="179" placeholder="78">
+              </div>
+              <div class="form-row">
+                <label for="input-gsd">GSD (m/px)</label>
+                <input id="input-gsd" name="gsd_m_per_px" type="number" step="any" min="0.001" placeholder="0.05">
+              </div>
+            </div>
+            <div class="form-two-col">
+              <div class="form-row">
+                <label for="input-gnss">GNSS / NavIC Telemetry Source</label>
+                <select id="input-gnss" name="gnss_constellation" class="select-input">
+                  <option value="">Auto-detect from EXIF / unavailable</option>
+                  <option value="NavIC (IRNSS L5/S)">NavIC-derived telemetry (IRNSS L5/S)</option>
+                  <option value="NavIC + GPS Multi-GNSS">NavIC + GPS Multi-GNSS</option>
+                  <option value="Operator-supplied coordinates">Operator-supplied coordinates</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label for="input-hdop">NavIC / GNSS HDOP (optional)</label>
+                <input id="input-hdop" name="navic_hdop" type="number" step="any" min="0" placeholder="1.2">
+              </div>
+            </div>
+          </fieldset>
+
+          <div class="form-actions">
+            <label class="checkbox-label">
+              <input id="input-run-agents" name="run_agents" type="checkbox" checked>
+              Run specialized Gemini AI agents after ingestion
+            </label>
+            <button type="submit" id="btn-upload-submit" class="btn btn-primary">Analyze &amp; Ingest</button>
+          </div>
+        </form>
+      </section>
+    </div>
+
+    <!-- Specialized AI Agents & Human-Reviewed Recommendations -->
+    <section class="panel" aria-labelledby="agents-heading">
+      <div class="panel-header">
+        <div>
+          <h2 id="agents-heading" class="panel-title">Specialized AI Agents &amp; Human-Reviewed Decision Support</h2>
+          <p class="panel-subtitle">5-agent Gemini pipeline grounded strictly in verified telemetry · Human review required</p>
+        </div>
+        <button type="button" id="btn-run-agents" class="btn btn-primary">Run Specialized AI Agents</button>
+      </div>
+
+      <div id="agents-grid" class="agents-grid" aria-label="AI agent execution outputs"></div>
+
+      <div class="recommendations-block">
+        <h3 class="section-subheading">Evidence-Grounded Recommendations (Human Review Gate)</h3>
+        <div id="recommendations-list" class="recommendations-list"></div>
+      </div>
+    </section>
+
+    <!-- Detections Table, Independent Validation, Performance & Exports -->
+    <div class="secondary-grid">
+      <section class="panel" aria-labelledby="detections-heading">
+        <div class="panel-header">
+          <div>
+            <h2 id="detections-heading" class="panel-title">Detection Telemetry &amp; Exports</h2>
+            <p class="panel-subtitle">Click a georeferenced row to focus the OpenStreetMap marker</p>
+          </div>
+          <div class="export-controls">
+            <label for="category-filter" class="sr-only">Filter detections by category</label>
+            <select id="category-filter" class="select-input">
+              <option value="all">All Categories</option>
+              <option value="person">Person</option>
+              <option value="vehicle">Vehicle</option>
+              <option value="building">Building</option>
+            </select>
+            <button type="button" id="btn-export-csv" class="btn btn-secondary">Export CSV</button>
+            <button type="button" id="btn-export-geojson" class="btn btn-secondary">Export GeoJSON</button>
+          </div>
+        </div>
+
+        <div class="table-scroll">
+          <table class="data-table" aria-label="Object detections table">
+            <thead>
+              <tr>
+                <th scope="col">ID</th>
+                <th scope="col">Label</th>
+                <th scope="col">Category</th>
+                <th scope="col">Conf</th>
+                <th scope="col">Coordinates (WGS84)</th>
+                <th scope="col">UTM</th>
+              </tr>
+            </thead>
+            <tbody id="detections-body"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="validation-heading">
+        <div class="panel-header">
+          <div>
+            <h2 id="validation-heading" class="panel-title">Ground-Truth Validation &amp; CPU Performance</h2>
+            <p class="panel-subtitle">Honest accuracy against independent labels and measured CPU timing</p>
+          </div>
+        </div>
+
+        <div id="accuracy-panel" class="validation-box"></div>
+        <div id="performance-panel" class="validation-box"></div>
+        <div id="benchmark-panel" class="validation-box hidden"></div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="footer" role="contentinfo">
+    <p>ResQOrbit — Built for PromptWars × TechSpark. All detections, coordinates, and agent recommendations require human verification prior to emergency dispatch.</p>
+  </footer>
+
+  <script id="initial-missions-data" type="application/json">{{ initial_missions | tojson }}</script>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin="anonymous"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

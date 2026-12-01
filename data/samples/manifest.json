@@ -1,0 +1,26 @@
+{
+  "missions": [
+    {
+      "mission_id": "chennai-flood-aerial-2015",
+      "name": "Chennai Urban Flooding \u2014 Aerial Sector",
+      "source_type": "uav_image",
+      "dataset_attribution": "Wikimedia Commons (Wikimedia Commons)",
+      "license_info": "CC BY-SA 4.0",
+      "primary_media": "chennai_flood_aerial.jpg",
+      "metadata_override": {
+        "telemetry_note": "Chennai urban flood archival aerial image. Camera EXIF GPS/altitude checked; no fabricated pixel coordinates."
+      }
+    },
+    {
+      "mission_id": "chennai-rain-aerial-dec2015",
+      "name": "Chennai Flood Inundation \u2014 Dec 2015 Aerial",
+      "source_type": "uav_image",
+      "dataset_attribution": "Wikimedia Commons / PIB (Wikimedia Commons)",
+      "license_info": "GODL-India",
+      "primary_media": "chennai_flood_relief_2015.jpg",
+      "metadata_override": {
+        "telemetry_note": "Official aerial documentation of Chennai rain-hit zone (Dec 3, 2015). Only genuine embedded EXIF metadata is used."
+      }
+    }
+  ]
+}
